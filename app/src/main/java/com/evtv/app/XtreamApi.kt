@@ -40,9 +40,24 @@ data class AccountInfo(
 )
 
 /** Kullanıcının yapıştırdığı M3U linkinden (get.php?username=..&password=..) bilgileri ayıklar. */
-data class ParsedLink(val server: String, val user: String?, val pass: String?)
+data class ParsedLink(val server: String, val user: String?, val pass: String?, val backups: List<String> = emptyList())
+
+/** Yapıştırılan metindeki tüm sunucu adresleri (alt alta, virgüllü ya da bitişik yapışmış olsa bile) */
+fun extractServers(raw: String): List<String> {
+    val found = Regex("""https?://.+?(?=https?://|[\s,;]|$)""", RegexOption.IGNORE_CASE).findAll(raw)
+        .map { it.value.trim().trimEnd('/', '.', ')') }
+        .filter { it.length > 10 }
+        .map { XtreamApi.normalize(it) }
+        .toList()
+    return found.distinct()
+}
 
 fun parseServerInput(raw: String): ParsedLink {
+    // Birden fazla adres yapıştırıldıysa: ilki ana sunucu, diğerleri yedek
+    val many = extractServers(raw)
+    if (many.size > 1 && !raw.contains("username=", true)) {
+        return ParsedLink(many.first(), null, null, many.drop(1))
+    }
     val s = raw.trim()
     return try {
         val u = Uri.parse(if (s.startsWith("http")) s else "http://$s")

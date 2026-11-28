@@ -198,6 +198,13 @@ fun PlayerScreen(vm: AppViewModel) {
                 ps.ext = if (ps.ext == "ts") "m3u8" else "ts"
                 reloadKey++
             }
+            // Sunucuya hiç ulaşılamıyorsa yedek adrese geç ve kanalı oradan aç
+            err.errorCode in 2000..2999 && vm.failover() -> {
+                ps.retries = 0
+                ps.triedOtherExt = false
+                ps.ext = vm.streamExt
+                reloadKey++
+            }
             else -> {
                 buffering = false
                 errorText = when (err.errorCode) {

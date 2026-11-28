@@ -167,10 +167,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             loading = true
             error = null
             try {
-                val a = XtreamApi(parsed.server, user, password)
-                val r = a.login()
+                // Ana adres çalışmazsa yapıştırılan diğer adresler sırayla denenir
+                val candidates = (listOf(parsed.server) + parsed.backups).distinct()
+                var a = XtreamApi(candidates.first(), user, password)
+                var r = runCatching { a.login() }.getOrElse { e ->
+                    if (candidates.size == 1) throw e
+                    LoginResult(false, "Sunucuya bağlanılamadı: ${friendly(e as? Exception ?: Exception(e))}", "ts")
+                }
+                for (cand in candidates.drop(1)) {
+                    if (r.ok) break
+                    val b = XtreamApi(cand, user, password)
+                    val rb = runCatching { b.login() }.getOrNull() ?: continue
+                    a = b
+                    r = rb
+                }
                 if (r.ok) {
-                    val sameAccount = prefs.server == a.base && prefs.user == user
+                    // Aynı kullanıcı adı = aynı hesap (sadece sunucu adresi değişmiş olabilir)
+                    val sameAccount = prefs.user == user
                     if (!sameAccount) {
                         // Başka hesaba geçildi: eski önbellek ve kategori seçimi geçersiz
                         cache.clear()
@@ -183,6 +196,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         prefs.lastSeriesCat = ""
                     }
                     prefs.server = a.base
+                    if (parsed.backups.isNotEmpty()) prefs.backupServers = candidates.filter { it != a.base }
+                    serverCount = servers().size
                     prefs.user = user
                     prefs.pass = password
                     prefs.streamExt = r.preferredExt
@@ -229,6 +244,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // Sunucuya ulaşılamıyorsa yedek adrese geçip bir kez daha dene
+                if (isNetworkError(e) && failover()) {
+                    viewModelScope.launch {
+                        kotlinx.coroutines.yield()
+                        load(useCache = false)
+                    }
+                    return@launch
+                }
                 error = if (hadList) "Liste güncellenemedi, kayıtlı liste gösteriliyor."
                 else "Kanallar yüklenemedi: ${friendly(e)}"
             } finally {
@@ -1105,6 +1128,92 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun closeGuide() {
         liveGuideMode = false
         pendingFocus = FocusTarget.Category
+    }
+
+    // ---- Yedek sunucular ----
+
+    /** Ana + yedek sunucu adresleri (sırayla) */
+    fun servers(): List<String> = (listOf(prefs.server) + prefs.backupServers).filter { it.isNotBlank() }.distinct()
+
+    var serverCount by mutableIntStateOf(servers().size)
+        private set
+
+    /** Şu an kullanılan sunucu */
+    val currentServer: String get() = api?.base ?: prefs.server
+
+    /** Sunucu değişince kısa süre gösterilen bilgi */
+    var serverNotice by mutableStateOf<String?>(null)
+        private set
+
+    private var failingOver = false
+
+    fun isNetworkError(e: Throwable): Boolean =
+        e is java.net.UnknownHostException || e is java.net.SocketTimeoutException ||
+            e is java.net.ConnectException || e is javax.net.ssl.SSLException ||
+            e is java.net.NoRouteToHostException ||
+            (e is java.io.IOException && (e.message?.contains("HTTP 5") == true || e.message?.contains("HTTP 4") == true))
+
+    /**
+     * Sıradaki çalışan sunucuya geçer. Başarılıysa true.
+     * Sadece yedek adres girilmişse işe yarar.
+     */
+    suspend fun failover(): Boolean {
+        if (failingOver) return false
+        val list = servers()
+        if (list.size < 2) return false
+        failingOver = true
+        try {
+            val cur = currentServer
+            val start = list.indexOf(cur).coerceAtLeast(0)
+            for (k in 1 until list.size) {
+                val cand = list[(start + k) % list.size]
+                val a = XtreamApi(cand, prefs.user, prefs.pass)
+                val ok = runCatching { kotlinx.coroutines.withTimeout(15_000) { a.login().ok } }.getOrDefault(false)
+                if (ok) {
+                    api = a
+                    prefs.server = a.base
+                    prefs.backupServers = list.filter { it != a.base }
+                    serverNotice = "Sunucuya ulaşılamadı, yedek adrese geçildi: ${android.net.Uri.parse(a.base).host ?: a.base}"
+                    viewModelScope.launch {
+                        delay(6_000)
+                        serverNotice = null
+                    }
+                    return true
+                }
+            }
+            return false
+        } finally {
+            failingOver = false
+        }
+    }
+
+    /** Elle sonraki sunucuya geç (Ayarlar'dan) */
+    fun switchServerNow() {
+        viewModelScope.launch {
+            serverNotice = "Sunucular deneniyor…"
+            if (failover()) load(useCache = false)
+            else {
+                serverNotice = "Çalışan başka sunucu bulunamadı."
+                delay(5_000)
+                serverNotice = null
+            }
+        }
+    }
+
+    /** Ayarlar'dan yedek adresleri kaydet (yapıştırılan liste) */
+    fun setBackupServers(raw: String) {
+        val list = extractServers(raw).filter { it != prefs.server }
+        prefs.backupServers = list
+        serverCount = servers().size
+    }
+
+    val backupServersText: String get() = prefs.backupServers.joinToString("  ")
+
+    /** Eski sunucuyla oluşturulmuş bir yayın adresini şimdiki sunucuya çevir */
+    fun rebase(url: String): String {
+        val cur = currentServer
+        for (s in servers()) if (s != cur && url.startsWith(s)) return cur + url.removePrefix(s)
+        return url
     }
 
     fun logout() {

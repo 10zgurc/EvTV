@@ -129,6 +129,16 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("groupCats2", false)
         set(v) = p.edit().putBoolean("groupCats2", v).apply()
 
+    /** Yedek sunucu adresleri (ana sunucu çalışmazsa sırayla denenir) */
+    var backupServers: List<String>
+        get() = try {
+            val a = org.json.JSONArray(p.getString("backups", "[]"))
+            (0 until a.length()).map { a.getString(it) }
+        } catch (e: Exception) {
+            emptyList()
+        }
+        set(v) = p.edit().putString("backups", org.json.JSONArray(v).toString()).apply()
+
     val hasAccount: Boolean get() = server.isNotBlank() && user.isNotBlank()
 
     /** Önbelleğin hangi hesaba ait olduğunu anlamak için. */

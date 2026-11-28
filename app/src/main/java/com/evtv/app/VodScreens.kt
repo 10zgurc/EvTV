@@ -134,6 +134,10 @@ fun HomeScreen(vm: AppViewModel, st: HomeStates) {
                 }
             }
             Spacer(Modifier.weight(1f))
+            vm.serverNotice?.let {
+                Text(it, color = C.accent, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(end = 12.dp).width(320.dp))
+            }
             if (vm.refreshing || vm.vodCatsLoading) {
                 CircularProgressIndicator(color = C.sub, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
             }
@@ -549,6 +553,7 @@ fun SettingsPane(vm: AppViewModel) {
         Text("Hesap", color = C.accent, fontSize = 16.sp, modifier = Modifier.padding(start = 14.dp, bottom = 4.dp))
         LaunchedEffect(Unit) { vm.refreshAccount() }
         AccountRows(vm)
+        ServerRows(vm)
         LoginInfoRow(vm)
         FocusRow(onClick = {
             if (!vm.refreshing) vm.load()
@@ -859,5 +864,35 @@ fun LoginInfoRow(vm: AppViewModel) {
             }
         }
         Text(if (show) "Gizle" else "Göster", color = if (f) C.text else C.accent, fontSize = 15.sp)
+    }
+}
+
+/** Sunucu adresleri: şu an hangisi, yedekler, elle geçiş */
+@Composable
+fun ServerRows(vm: AppViewModel) {
+    val fm = androidx.compose.ui.platform.LocalFocusManager.current
+    var text by remember { mutableStateOf(vm.backupServersText) }
+    Column(Modifier.padding(start = 14.dp, bottom = 6.dp)) {
+        Text(
+            "Sunucu: ${android.net.Uri.parse(vm.currentServer).host ?: vm.currentServer}" +
+                if (vm.serverCount > 1) "  •  ${vm.serverCount - 1} yedek adres" else "  •  yedek adres yok",
+            color = C.text, fontSize = 16.sp,
+        )
+        vm.serverNotice?.let { Text(it, color = C.accent, fontSize = 14.sp) }
+    }
+    if (vm.serverCount > 1) {
+        FocusRow(onClick = { vm.switchServerNow() }) {
+            Text("Sonraki sunucuya geç", color = C.text, fontSize = 17.sp)
+        }
+    }
+    Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+        TvField(
+            "Yedek sunucu adresleri (satıcının listesini yapıştır)", text,
+            { text = it; vm.setBackupServers(it) }, fm,
+        )
+        Text(
+            "Ana sunucu çalışmazsa uygulama bunları sırayla dener. Telefondaki Google TV klavyesiyle tüm listeyi tek seferde yapıştırabilirsin.",
+            color = C.sub, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp, bottom = 8.dp),
+        )
     }
 }

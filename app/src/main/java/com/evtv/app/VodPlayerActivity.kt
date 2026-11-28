@@ -88,6 +88,7 @@ class VodPlayerActivity : ComponentActivity() {
     private val autoChecked = HashSet<String>()
     private var queue: List<VodPlay> = emptyList()
     private var hasError = false
+    private var triedFailover = false
     private val handler = Handler(Looper.getMainLooper())
 
     private val saver = object : Runnable {
@@ -169,7 +170,10 @@ class VodPlayerActivity : ComponentActivity() {
             }
 
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY) hideMessage()
+                if (state == Player.STATE_READY) {
+                    hideMessage()
+                    triedFailover = false
+                }
                 if (state == Player.STATE_ENDED) {
                     currentItem()?.let { PlayBridge.vm?.markDone(it.key) }
                     finish()
@@ -177,6 +181,30 @@ class VodPlayerActivity : ComponentActivity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                // Ağ hatasında önce yedek sunucuyu dene, video kaldığı yerden devam etsin
+                val vm2 = PlayBridge.vm
+                if (error.errorCode in 2000..2999 && vm2 != null && vm2.servers().size > 1 && !triedFailover) {
+                    triedFailover = true
+                    val idx = player.currentMediaItemIndex
+                    val pos = player.currentPosition
+                    lifecycleScope.launch {
+                        if (vm2.failover()) {
+                            val items = (0 until player.mediaItemCount).map { i ->
+                                val it0 = player.getMediaItemAt(i)
+                                val u = it0.localConfiguration?.uri?.toString() ?: return@map it0
+                                it0.buildUpon().setUri(vm2.rebase(u)).build()
+                            }
+                            queue = queue.map { it.copy(url = vm2.rebase(it.url)) }
+                            player.setMediaItems(items, idx, pos)
+                            player.prepare()
+                            player.play()
+                            toast("Yedek sunucuya geçildi")
+                        } else {
+                            onPlayerError(error)
+                        }
+                    }
+                    return
+                }
                 showMessage(
                     when (error.errorCode) {
                         PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->

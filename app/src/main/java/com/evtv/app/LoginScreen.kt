@@ -67,7 +67,7 @@ fun LoginScreen(vm: AppViewModel) {
         Spacer(Modifier.height(28.dp))
 
         Column(Modifier.width(560.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            TvField("Sunucu adresi (örn. http://ornek.com:8080)", server, { server = it }, fm,
+            TvField("Sunucu adresi (birden fazlaysa hepsini yapıştırabilirsin)", server, { server = it }, fm,
                 KeyboardType.Uri, modifier = Modifier.focusRequester(first))
             TvField("Kullanıcı adı", user, { user = it }, fm)
             TvField("Şifre", pass, { pass = it }, fm, KeyboardType.Password, password = true, last = true)
