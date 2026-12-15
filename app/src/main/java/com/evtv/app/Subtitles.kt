@@ -28,6 +28,8 @@ data class SubResult(
     val downloads: Int,
     val hearingImpaired: Boolean,
     val machine: Boolean,
+    /** Tam bu video dosyası için hazırlanmış (senkron olma ihtimali çok yüksek) */
+    val hashMatch: Boolean = false,
 )
 
 /** Sağlayıcıların ad önekleri ("TR:", "|EN|", "4K" ...) ve yıl temizlenir. */
@@ -97,9 +99,10 @@ class OpenSubtitles(private val ctx: Context, private val prefs: Prefs) {
         t
     }
 
-    suspend fun search(meta: SubMeta, langs: List<String>): List<SubResult> = withContext(Dispatchers.IO) {
+    suspend fun search(meta: SubMeta, langs: List<String>, movieHash: String? = null): List<SubResult> = withContext(Dispatchers.IO) {
         // Parametreler alfabetik ve küçük harf olmalı (API öyle istiyor)
         val p = sortedMapOf<String, String>()
+        if (!movieHash.isNullOrBlank()) p["moviehash"] = movieHash
         // Boş liste = tüm diller
         if (langs.isNotEmpty()) p["languages"] = langs.joinToString(",") { it.lowercase() }
         if (meta.season != null && meta.episode != null) {
@@ -130,11 +133,13 @@ class OpenSubtitles(private val ctx: Context, private val prefs: Prefs) {
                 downloads = a.optInt("download_count"),
                 hearingImpaired = a.optBoolean("hearing_impaired"),
                 machine = a.optBoolean("machine_translated") || a.optBoolean("ai_translated"),
+                hashMatch = a.optBoolean("moviehash_match"),
             )
         }
         // Önce tercih edilen dil, sonra insan çevirisi, sonra en çok indirilen
         out.sortedWith(
             compareBy<SubResult> { r -> langs.indexOfFirst { it.equals(r.lang, true) }.let { i -> if (i < 0) 99 else i } }
+                .thenByDescending { it.hashMatch }
                 .thenBy { it.machine }
                 .thenBy { it.hearingImpaired }
                 .thenByDescending { it.downloads }
@@ -176,4 +181,58 @@ private fun decodeSubtitle(bytes: ByteArray): String {
         String(bytes, charset("windows-1254"))
     }
     return text.removePrefix("﻿")
+}
+
+/**
+ * OpenSubtitles "moviehash": dosya boyutu + ilk ve son 64 KB'nin 64 bitlik toplamı.
+ * Videoyu indirmeden, sadece iki küçük parça istenerek hesaplanır.
+ */
+suspend fun movieHash(url: String): String? = withContext(Dispatchers.IO) {
+    val chunk = 65536
+    fun range(from: Long, to: Long): Pair<ByteArray, Long>? {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 10_000
+        c.readTimeout = 15_000
+        c.setRequestProperty("User-Agent", USER_AGENT)
+        c.setRequestProperty("Range", "bytes=$from-$to")
+        return try {
+            if (c.responseCode != 206) return null
+            val total = c.getHeaderField("Content-Range")?.substringAfter('/')?.toLongOrNull() ?: return null
+            c.inputStream.use { it.readBytes() } to total
+        } finally {
+            c.disconnect()
+        }
+    }
+    try {
+        val (head, size) = range(0, (chunk - 1).toLong()) ?: return@withContext null
+        if (size < chunk * 2L || head.size < chunk) return@withContext null
+        val (tail, _) = range(size - chunk, size - 1) ?: return@withContext null
+        if (tail.size < chunk) return@withContext null
+        var h = size
+        for (buf in listOf(head, tail)) {
+            val bb = ByteBuffer.wrap(buf, 0, chunk).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            repeat(chunk / 8) { h += bb.long }
+        }
+        String.format("%016x", h)
+    } catch (e: Exception) {
+        null
+    }
+}
+
+/**
+ * Altyazı dosyasının zamanlarını kaydırır (offsetMs) ve/veya ölçekler (kare hızı farkı).
+ * SRT ve VTT zaman damgaları: 00:01:02,345 veya 00:01:02.345
+ */
+fun retimeSubtitle(src: File, dst: File, offsetMs: Long, scale: Double): File {
+    val text = src.readText(Charsets.UTF_8)
+    val re = Regex("""(\d{1,2}):(\d{2}):(\d{2})([,.])(\d{3})""")
+    val out = re.replace(text) { m ->
+        val (h, mi, se, sep, ms) = m.destructured
+        val t = ((h.toLong() * 3600 + mi.toLong() * 60 + se.toLong()) * 1000 + ms.toLong())
+        val nt = ((t * scale).toLong() + offsetMs).coerceAtLeast(0)
+        String.format("%02d:%02d:%02d%s%03d", nt / 3_600_000, nt / 60_000 % 60, nt / 1000 % 60, sep, nt % 1000)
+    }
+    dst.parentFile?.mkdirs()
+    dst.writeText(out, Charsets.UTF_8)
+    return dst
 }

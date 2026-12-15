@@ -84,6 +84,14 @@ class VodPlayerActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
     private lateinit var subs: OpenSubtitles
     private var subResults: List<SubResult> = emptyList()
+    // ---- İnternetten eklenen altyazının zaman ayarı ----
+    private var subSrc: java.io.File? = null
+    private var subLang = ""
+    private var subLabel = ""
+    private var subOffset = 0L
+    private var subScale = 1.0
+    private var retimeCount = 0
+    private val hashes = HashMap<String, String?>()
     /** Otomatik altyazı kontrolü yapılmış öğeler */
     private val autoChecked = HashSet<String>()
     private var queue: List<VodPlay> = emptyList()
@@ -158,6 +166,12 @@ class VodPlayerActivity : ComponentActivity() {
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && prevIndex != MC.INDEX_UNSET) {
                     // Önceki bölüm sonuna kadar izlendi
                     queue.getOrNull(prevIndex)?.let { PlayBridge.vm?.markDone(it.key) }
+                }
+                // Yeni bölüm/film: önceki altyazının zaman ayarı ona ait değil
+                if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                    subSrc = null
+                    subOffset = 0
+                    subScale = 1.0
                 }
                 mediaItem?.mediaId?.let { id ->
                     if (id.startsWith("e")) PlayBridge.vm?.onEpisodeStarted(id.removePrefix("e"))
@@ -492,21 +506,21 @@ class VodPlayerActivity : ComponentActivity() {
             if (l != langs[0] && hasEmbedded(tracks, l)) break
             val cached = subs.cacheFile(q.key, l)
             if (cached.exists()) {
-                attachSubtitle(cached, l, "${langName(l)} (internet)")
+                useSubtitle(cached, l, "${langName(l)} (internet)")
                 return
             }
         }
         if (!prefs.osConfigured || q.meta == null) return
         lifecycleScope.launch {
             try {
-                val results = subs.search(q.meta, langs)
+                val results = subs.search(q.meta, langs, hashFor(q))
                 for (l in langs) {
                     if (l != langs[0] && hasEmbedded(tracks, l)) return@launch // yedek dil videoda zaten var
                     val best = results.firstOrNull { it.lang.equals(l, true) } ?: continue
                     val f = subs.download(best, subs.cacheFile(q.key, l))
                     if (currentItem()?.key == q.key) {
-                        attachSubtitle(f, l, "${langName(l)} (internet)")
-                        toast("${langName(l)} altyazı internetten eklendi")
+                        useSubtitle(f, l, "${langName(l)} (internet)")
+                        toast("${langName(l)} altyazı internetten eklendi" + if (best.hashMatch) " (bu dosyaya özel)" else "")
                     }
                     return@launch
                 }
@@ -516,21 +530,111 @@ class VodPlayerActivity : ComponentActivity() {
         }
     }
 
+    /** Dosya parmak izi (OpenSubtitles'ta tam bu dosyaya ait altyazıyı bulmak için), video başına bir kez */
+    private suspend fun hashFor(q: VodPlay): String? {
+        if (hashes.containsKey(q.key)) return hashes[q.key]
+        val h = runCatching { movieHash(q.url) }.getOrNull()
+        hashes[q.key] = h
+        return h
+    }
+
+    // ---------------- Altyazı zamanı ----------------
+
+    private val timePrefs by lazy { getSharedPreferences("evtv_subtime", MODE_PRIVATE) }
+
+    /** İnternetten gelen altyazıyı kullan; bu video için kayıtlı zaman ayarı varsa uygula */
+    private fun useSubtitle(file: java.io.File, lang: String, label: String) {
+        subSrc = file
+        subLang = lang
+        subLabel = label
+        val saved = currentItem()?.let { timePrefs.getString(it.key, null) }
+        subOffset = saved?.substringBefore(',')?.toLongOrNull() ?: 0L
+        subScale = saved?.substringAfter(',', "")?.toDoubleOrNull() ?: 1.0
+        applyTiming()
+    }
+
+    private fun applyTiming() {
+        val src = subSrc ?: return
+        if (subOffset == 0L && subScale == 1.0) {
+            attachSubtitle(src, subLang, subLabel)
+            return
+        }
+        val dst = java.io.File(cacheDir, "subs/adj_${retimeCount++ % 4}_${src.name}")
+        val f = runCatching { retimeSubtitle(src, dst, subOffset, subScale) }.getOrElse { src }
+        attachSubtitle(f, subLang, subLabel)
+    }
+
+    private fun timingText(): String {
+        val off = if (subOffset == 0L) "0 sn" else String.format("%+.1f sn", subOffset / 1000.0).replace('.', ',')
+        val sc = when {
+            subScale > 1.01 -> "hız: 23.976→25"
+            subScale < 0.99 -> "hız: 25→23.976"
+            else -> "hız: normal"
+        }
+        return "Altyazı zamanı: $off  •  $sc"
+    }
+
+    private fun adjustTiming(deltaMs: Long = 0, nextScale: Boolean = false, reset: Boolean = false) {
+        when {
+            reset -> { subOffset = 0; subScale = 1.0 }
+            nextScale -> subScale = when {
+                subScale == 1.0 -> 25.0 / 23.976
+                subScale > 1.0 -> 23.976 / 25.0
+                else -> 1.0
+            }
+            else -> subOffset += deltaMs
+        }
+        currentItem()?.let { timePrefs.edit().putString(it.key, "$subOffset,$subScale").apply() }
+        applyTiming()
+        subStatus.text = timingText()
+        toast(timingText())
+    }
+
+    /** Panelde listelenecek satırlar: metin + basınca ne olacağı */
+    private fun showRows(rows: List<Pair<String, () -> Unit>>, accent: Int, select: Int) {
+        subList.adapter = object : ArrayAdapter<String>(
+            this@VodPlayerActivity, android.R.layout.simple_list_item_1, rows.map { it.first },
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View {
+                val v = super.getView(position, convertView, parent) as TextView
+                v.setTextColor(if (position < accent) 0xFF8AB4FF.toInt() else Color.WHITE)
+                v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                v.maxLines = 3
+                return v
+            }
+        }
+        subList.setOnItemClickListener { _, _, pos, _ -> rows.getOrNull(pos)?.second?.invoke() }
+        subList.requestFocus()
+        subList.setSelection(select.coerceIn(0, (rows.size - 1).coerceAtLeast(0)))
+    }
+
+    /** Zaman ayar satırları (sadece internetten altyazı eklendiyse) */
+    private fun timingRows(): List<Pair<String, () -> Unit>> {
+        if (subSrc == null) return emptyList()
+        return listOf(
+            "⏪  Altyazı geç geliyor → 0,5 sn öne al" to { adjustTiming(-500) },
+            "⏩  Altyazı erken geliyor → 0,5 sn geri al" to { adjustTiming(500) },
+            "🐢  Başta doğru, gittikçe kayıyor → hızı düzelt" to { adjustTiming(nextScale = true) },
+            "↺  Zaman ayarını sıfırla" to { adjustTiming(reset = true) },
+        )
+    }
+
     private fun openSubtitlePanel() {
         subPanel.visibility = View.VISIBLE
         view.hideController()
         val q = currentItem()
+        val timing = timingRows()
         when {
-            !prefs.osConfigured -> {
-                subList.adapter = null
+            !prefs.osConfigured || q?.meta == null -> {
                 subResults = emptyList()
-                subStatus.text = "Kullanmak için ana ekranda Ayarlar → İnternetten altyazı bölümüne ücretsiz OpenSubtitles.com " +
-                    "hesabını ve API anahtarını gir.\n\nGeri: kapat"
-                subPanel.requestFocus()
-                return
-            }
-            q?.meta == null -> {
-                subStatus.text = "Bu video için altyazı aranamıyor."
+                subStatus.text = when {
+                    timing.isNotEmpty() -> timingText()
+                    !prefs.osConfigured -> "Kullanmak için ana ekranda Ayarlar → İnternetten altyazı bölümüne ücretsiz OpenSubtitles.com " +
+                        "hesabını ve API anahtarını gir.\n\nGeri: kapat"
+                    else -> "Bu video için altyazı aranamıyor."
+                }
+                showRows(timing, timing.size, 0)
+                if (timing.isEmpty()) subPanel.requestFocus()
                 return
             }
         }
@@ -539,43 +643,36 @@ class VodPlayerActivity : ComponentActivity() {
 
     /** langs boşsa tüm dillerde arar. */
     private fun runSubtitleSearch(meta: SubMeta, langs: List<String>) {
-        subList.adapter = null
+        val q = currentItem()
         subResults = emptyList()
-        subStatus.text = if (langs.isEmpty()) "Tüm dillerde aranıyor…" else "Aranıyor: ${langs.joinToString(", ") { langName(it) }}…"
+        val timing = timingRows()
+        showRows(timing, timing.size, 0)
+        subStatus.text = (if (timing.isNotEmpty()) timingText() + "\n" else "") +
+            if (langs.isEmpty()) "Tüm dillerde aranıyor…" else "Aranıyor: ${langs.joinToString(", ") { langName(it) }}…"
         lifecycleScope.launch {
             try {
-                val found = subs.search(meta, langs).take(if (langs.isEmpty()) 120 else 60)
-                // Listenin başında: "tüm dillerde ara" veya "seçili dillere dön"
-                val switchRow = if (langs.isEmpty()) "← Sadece ${panelLangs().joinToString(", ") { langName(it) }}"
-                else "🌐 Tüm dillerde ara (${SUB_LANGS.size}+ dil)"
+                val hash = q?.let { hashFor(it) }
+                val found = subs.search(meta, langs, hash).take(if (langs.isEmpty()) 120 else 60)
                 subResults = found
-                subStatus.text = if (found.isEmpty()) "Altyazı bulunamadı." else "Seç ve orta tuşa bas (${found.size} sonuç)"
-                val rows = listOf(switchRow) + found.map { r ->
+                val switchRow = (if (langs.isEmpty()) "← Sadece ${panelLangs().joinToString(", ") { langName(it) }}"
+                else "🌐 Tüm dillerde ara (${SUB_LANGS.size}+ dil)") to {
+                    runSubtitleSearch(meta, if (langs.isEmpty()) panelLangs() else emptyList())
+                }
+                val resultRows = found.map { r ->
                     val tags = listOfNotNull(
+                        if (r.hashMatch) "✓ bu dosyaya özel" else null,
                         langName(r.lang),
                         if (r.machine) "otomatik çeviri" else null,
                         if (r.hearingImpaired) "işitme engelli" else null,
                         "${r.downloads} indirme",
                     ).joinToString(" • ")
-                    "${r.release}\n$tags"
+                    "${r.release}\n$tags" to { pickSubtitle(r) }
                 }
-                subList.adapter = object : ArrayAdapter<String>(
-                    this@VodPlayerActivity, android.R.layout.simple_list_item_1, rows,
-                ) {
-                    override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View {
-                        val v = super.getView(position, convertView, parent) as TextView
-                        v.setTextColor(if (position == 0) 0xFF8AB4FF.toInt() else Color.WHITE)
-                        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                        v.maxLines = 3
-                        return v
-                    }
-                }
-                subList.setOnItemClickListener { _, _, pos, _ ->
-                    if (pos == 0) runSubtitleSearch(meta, if (langs.isEmpty()) panelLangs() else emptyList())
-                    else subResults.getOrNull(pos - 1)?.let { pickSubtitle(it) }
-                }
-                subList.requestFocus()
-                subList.setSelection(if (found.isEmpty()) 0 else 1)
+                subStatus.text = (if (timing.isNotEmpty()) timingText() + "\n" else "") +
+                    if (found.isEmpty()) "Altyazı bulunamadı." else "Seç ve orta tuşa bas (${found.size} sonuç)" +
+                        if (found.any { it.hashMatch }) " • ✓ olanlar bu dosyaya özel, genelde tam senkron" else ""
+                val rows = timing + listOf(switchRow) + resultRows
+                showRows(rows, timing.size + 1, if (timing.isNotEmpty()) 0 else if (found.isEmpty()) 0 else 1)
             } catch (e: Exception) {
                 subStatus.text = e.message ?: "Altyazı aranamadı."
             }
@@ -595,7 +692,9 @@ class VodPlayerActivity : ComponentActivity() {
                 val f = subs.download(r, java.io.File(cacheDir, "subs/${q.key}_${r.lang}_${r.fileId}.srt"))
                 // Bir dahaki sefere otomatik bu kullanılsın
                 f.copyTo(subs.cacheFile(q.key, r.lang), overwrite = true)
-                attachSubtitle(f, r.lang, "${langName(r.lang)} (internet)")
+                // Yeni dosya: önceki zaman ayarı geçerli değil
+                timePrefs.edit().remove(q.key).apply()
+                useSubtitle(f, r.lang, "${langName(r.lang)} (internet)")
                 closeSubtitlePanel()
                 toast("Altyazı eklendi")
             } catch (e: Exception) {
