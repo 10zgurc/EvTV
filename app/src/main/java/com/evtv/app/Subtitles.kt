@@ -224,15 +224,23 @@ suspend fun movieHash(url: String): String? = withContext(Dispatchers.IO) {
  * SRT ve VTT zaman damgaları: 00:01:02,345 veya 00:01:02.345
  */
 fun retimeSubtitle(src: File, dst: File, offsetMs: Long, scale: Double): File {
-    val text = src.readText(Charsets.UTF_8)
     val re = Regex("""(\d{1,2}):(\d{2}):(\d{2})([,.])(\d{3})""")
-    val out = re.replace(text) { m ->
-        val (h, mi, se, sep, ms) = m.destructured
-        val t = ((h.toLong() * 3600 + mi.toLong() * 60 + se.toLong()) * 1000 + ms.toLong())
-        val nt = ((t * scale).toLong() + offsetMs).coerceAtLeast(0)
-        String.format("%02d:%02d:%02d%s%03d", nt / 3_600_000, nt / 60_000 % 60, nt / 1000 % 60, sep, nt % 1000)
+    val sb = StringBuilder()
+    // Sadece zaman satırları ("-->" içerenler) işlenir; metin satırlarına dokunulmaz
+    src.forEachLine(Charsets.UTF_8) { line ->
+        if (line.contains("-->")) {
+            sb.append(re.replace(line) { m ->
+                val (h, mi, se, sep, ms) = m.destructured
+                val t = ((h.toLong() * 3600 + mi.toLong() * 60 + se.toLong()) * 1000 + ms.toLong())
+                val nt = ((t * scale).toLong() + offsetMs).coerceAtLeast(0)
+                String.format(java.util.Locale.US, "%02d:%02d:%02d%s%03d", nt / 3_600_000, nt / 60_000 % 60, nt / 1000 % 60, sep, nt % 1000)
+            })
+        } else {
+            sb.append(line)
+        }
+        sb.append('\n')
     }
     dst.parentFile?.mkdirs()
-    dst.writeText(out, Charsets.UTF_8)
+    dst.writeText(sb.toString(), Charsets.UTF_8)
     return dst
 }

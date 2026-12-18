@@ -553,15 +553,29 @@ class VodPlayerActivity : ComponentActivity() {
         applyTiming()
     }
 
-    private fun applyTiming() {
+    private var timingJob: kotlinx.coroutines.Job? = null
+
+    /**
+     * Zaman ayarını uygular. Dosya arka planda yeniden yazılır (ekran donmasın);
+     * art arda basışlarda sadece sonuncusu uygulanır.
+     */
+    private fun applyTiming(wait: Long = 0) {
         val src = subSrc ?: return
-        if (subOffset == 0L && subScale == 1.0) {
-            attachSubtitle(src, subLang, subLabel)
-            return
+        val off = subOffset
+        val sc = subScale
+        val lang = subLang
+        val label = subLabel
+        timingJob?.cancel()
+        timingJob = lifecycleScope.launch {
+            if (wait > 0) kotlinx.coroutines.delay(wait)
+            val f = if (off == 0L && sc == 1.0) src else {
+                val dst = java.io.File(cacheDir, "subs/adj_${retimeCount++ % 4}_${src.name}")
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    runCatching { retimeSubtitle(src, dst, off, sc) }.getOrElse { src }
+                }
+            }
+            attachSubtitle(f, lang, label)
         }
-        val dst = java.io.File(cacheDir, "subs/adj_${retimeCount++ % 4}_${src.name}")
-        val f = runCatching { retimeSubtitle(src, dst, subOffset, subScale) }.getOrElse { src }
-        attachSubtitle(f, subLang, subLabel)
     }
 
     private fun timingText(): String {
@@ -585,9 +599,9 @@ class VodPlayerActivity : ComponentActivity() {
             else -> subOffset += deltaMs
         }
         currentItem()?.let { timePrefs.edit().putString(it.key, "$subOffset,$subScale").apply() }
-        applyTiming()
+        // Art arda basışları topla: bırakınca bir kez uygula
+        applyTiming(wait = 600)
         subStatus.text = timingText()
-        toast(timingText())
     }
 
     /** Panelde listelenecek satırlar: metin + basınca ne olacağı */
